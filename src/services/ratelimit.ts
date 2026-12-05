@@ -170,41 +170,18 @@ export class RateLimitService {
     await this.db.prepare('DELETE FROM login_attempts_ip WHERE ip = ?').bind(key).run();
   }
 
-  // Cache API-backed fixed-window rate limiter.
-  // Uses Cloudflare edge cache instead of D1 — zero database writes, auto-expires via TTL.
-  // Per-colo isolation is acceptable (matches Cloudflare's own rate limiting behaviour).
+  // Fixed-window rate limiter.
+  // Historically this used the Cloudflare Cache API. On some edges cache.match()
+  // can stall indefinitely, which leaves public endpoints such as /api/config and
+  // /api/devices/knowndevice hanging until the client times out (and breaks client
+  // logins). Keep the budget in D1 instead so a slow edge cache can never wedge a
+  // request.
   private async consumeFixedWindowBudget(
     identifier: string,
     maxRequests: number,
     windowSeconds: number
   ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number }> {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const windowStart = nowSec - (nowSec % windowSeconds);
-    const windowEnd = windowStart + windowSeconds;
-    const ttl = Math.max(1, windowEnd - nowSec);
-
-    const cache = await caches.open('rate-limit');
-    const cacheKey = new Request(`https://rl/${identifier}/${windowStart}`);
-
-    const cached = await cache.match(cacheKey);
-    let count = 0;
-    if (cached) {
-      count = parseInt(await cached.text(), 10) || 0;
-    }
-
-    if (count >= maxRequests) {
-      return { allowed: false, remaining: 0, retryAfterSeconds: ttl };
-    }
-
-    count++;
-    await cache.put(
-      cacheKey,
-      new Response(String(count), {
-        headers: { 'Cache-Control': `public, max-age=${ttl}` },
-      })
-    );
-
-    return { allowed: true, remaining: Math.max(0, maxRequests - count) };
+    return this.consumeStrictBudgetWithWindow(identifier, maxRequests, windowSeconds);
   }
 
   async consumeStrictBudget(
