@@ -11,6 +11,25 @@ const CONFIG = {
   API_WINDOW_SECONDS: LIMITS.rateLimit.apiWindowSeconds,
 };
 
+// Public-endpoint rate-limit checks run on the hot path for every request. The
+// backing store (Cache API or D1) can stall indefinitely, so a check must never
+// be able to hang the request: race it against a timeout and fail open. A
+// degraded limiter then lets traffic through instead of wedging the endpoint.
+export const RATE_LIMIT_TIMEOUT_MS = 1000;
+
+export async function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const guarded = promise.catch(() => fallback);
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  try {
+    return await Promise.race([guarded, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export class RateLimitService {
   private static loginIpTableReady = false;
   private static strictBudgetTableReady = false;
@@ -192,6 +211,21 @@ export class RateLimitService {
   }
 
   async consumeStrictBudgetWithWindow(
+    identifier: string,
+    maxRequests: number,
+    windowSeconds: number
+  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds?: number }> {
+    const max = Math.max(1, Math.floor(maxRequests));
+    // Never let a stalled limiter store hang the caller (router or handler);
+    // fail open so an isolated endpoint stays responsive.
+    return withTimeout(
+      this.doConsumeStrictBudgetWithWindow(identifier, maxRequests, windowSeconds),
+      RATE_LIMIT_TIMEOUT_MS,
+      { allowed: true, remaining: max }
+    );
+  }
+
+  private async doConsumeStrictBudgetWithWindow(
     identifier: string,
     maxRequests: number,
     windowSeconds: number
